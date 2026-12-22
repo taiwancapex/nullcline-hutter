@@ -1,0 +1,4 @@
+* text=auto eol=lf
+upstream/** -text
+*.wasm binary
+*.c5 binary
