@@ -175,7 +175,7 @@ const NONE: usize = 0; // an empty one
 const BL: usize = 16; // components between two searches
 const R: usize = 16; // neighbours used at a time
 const S: usize = 20; // with the present vector
-const CUT: f32 = 0.000004; // neighbours per vector below which a tensor is not searched
+const CUT: f32 = 0.0000045; // neighbours per vector below which a tensor is not searched
 /// All earlier vectors on the residual axis. Those that fit the known part of the present
 /// one (its neighbours) predict its next component. (After lab-sign.)
 // by cache lines: the search is limited by memory
@@ -202,7 +202,6 @@ struct Bank {
 #[repr(C)]
 struct Sums {
     s: [i16; CAP],         // products with the present vector / 4
-    off: [bool; CAP / 16], // sixteen that can be left out of the rest of the search
 }
 /// What a search starts from.
 #[derive(Clone, Copy)]
@@ -345,57 +344,50 @@ impl Bank {
         });
         let mask = i8x16_splat((*bank!(src).add(1))[0] as i8 - 1); // 15; a constant would be made again every time
         let scale = 8.0 / (xinv * sqrt(half));
-        // less is enough to stay in the search
-        let near_scale = i16x8_splat((scale * c as f32 / (c as f32 + 56.0)) as i32 as i16);
         let scale = i16x8_splat(scale as i32 as i16);
         each!(j, 1, BANK.ns + 1, {
             let from = (*bank!(src).add(j))[0];
             let to = (*bank!(src).add(j + 1))[0];
             let mut u = if Bank::rate(j) < CUT { to } else { from };
             while u < to {
-                if !*bank!(sums.off).add(u / 16) {
-                    let mut y = bank!(y).add((c / BL - 1) * (CAP * 8) + u * 8) as *const v128;
-                    let mut near = all(0.0);
-                    let mut a = all(0.0);
-                    each!(n, 0, BL / 2, {
-                        let q = (t as *const v128).add(n * 2);
-                        let v = v128_load(y);
-                        a = i8x16_add_sat(a, i8x16_swizzle(v128_load(q), v128_and(v, mask)));
-                        a = i8x16_add_sat(a, i8x16_swizzle(v128_load(q.add(1)), v128_and(u32x4_shr(v, 4), mask)));
-                        y = y.add(1);
-                    });
-                    let mut any = all(0.0);
-                    each!(h, 0, 2, {
-                        let sp = (bank!(sums.s).add(u) as *mut v128).add(h);
-                        let s = i16x8_add(v128_load(sp), i16x8_extend_low_i8x16(a));
-                        a = i64x2_shuffle::<1, 1>(a, a);
-                        v128_store(sp, s);
-                        let need = i16x8_q15mulr_sat(v128_load((bank!(t).add(u) as *const v128).add(h)), scale);
-                        let hit = i16x8_gt(i16x8_abs(s), need);
-                        any = v128_or(any, hit);
-                        near = v128_or(near, i16x8_gt(i16x8_abs(s), i16x8_q15mulr_sat(v128_load((bank!(t).add(u) as *const v128).add(h)), near_scale)));
-                    });
-                    if v128_any_true(any) {
-                        for k in u..(u + 16).min(to) {
-                            let b = *bank!(sums.s).add(k) as f32 * 4.0 * xinv * *bank!(inv).add(k);
-                            let o = b * b * half + *bank!(lp).add(k);
-                            let o = o - low;
-                            if o > 0.0 {
-                                // in place of the weakest
-                                let mut w = 0;
-                                each!(i, 1, R, {
-                                    if *bank!(now.p).add(i) < *bank!(now.p).add(w) {
-                                        w = i;
-                                    }
-                                });
-                                if o > *bank!(now.p).add(w) {
-                                    *bank!(now.p).add(w) = o;
-                                    *bank!(now.id).add(w) = [k, j];
+                let mut y = bank!(y).add((c / BL - 1) * (CAP * 8) + u * 8) as *const v128;
+                let mut a = all(0.0);
+                each!(n, 0, BL / 2, {
+                    let q = (t as *const v128).add(n * 2);
+                    let v = v128_load(y);
+                    a = i8x16_add_sat(a, i8x16_swizzle(v128_load(q), v128_and(v, mask)));
+                    a = i8x16_add_sat(a, i8x16_swizzle(v128_load(q.add(1)), v128_and(u32x4_shr(v, 4), mask)));
+                    y = y.add(1);
+                });
+                let mut any = all(0.0);
+                each!(h, 0, 2, {
+                    let sp = (bank!(sums.s).add(u) as *mut v128).add(h);
+                    let s = i16x8_add(v128_load(sp), i16x8_extend_low_i8x16(a));
+                    a = i64x2_shuffle::<1, 1>(a, a);
+                    v128_store(sp, s);
+                    let need = i16x8_q15mulr_sat(v128_load((bank!(t).add(u) as *const v128).add(h)), scale);
+                    let hit = i16x8_gt(i16x8_abs(s), need);
+                    any = v128_or(any, hit);
+                });
+                if v128_any_true(any) {
+                    for k in u..(u + 16).min(to) {
+                        let b = *bank!(sums.s).add(k) as f32 * 4.0 * xinv * *bank!(inv).add(k);
+                        let o = b * b * half + *bank!(lp).add(k);
+                        let o = o - low;
+                        if o > 0.0 {
+                            // in place of the weakest
+                            let mut w = 0;
+                            each!(i, 1, R, {
+                                if *bank!(now.p).add(i) < *bank!(now.p).add(w) {
+                                    w = i;
                                 }
+                            });
+                            if o > *bank!(now.p).add(w) {
+                                *bank!(now.p).add(w) = o;
+                                *bank!(now.id).add(w) = [k, j];
                             }
                         }
                     }
-                    *bank!(sums.off).add(u / 16) = !v128_any_true(near);
                 }
                 u += 16;
             }
