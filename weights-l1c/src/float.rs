@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Context mixing for single bits, and the model of the scales and vectors.
-use super::model::{past, absorb, after, axpy, dot, identity, sqrt, squash, squash4, ln4, stretch, stretch4};
+use super::model::{norm, past, absorb, after, axpy, dot, first, identity, soften, sqrt, squash, squash4, ln4, stretch, stretch4};
 use super::simd::*;
 use core::ptr::null_mut;
 use super::{Dec, Tensor, BOARD, CELLS, MIX};
@@ -13,7 +13,7 @@ pub unsafe extern "C" fn mix(dec: &mut Dec, given: v128, set: usize, truth: u32)
     let x = X.as_mut_ptr();
     v128_store(x as *mut v128, given);
     each!(j, 0, 4, {
-        let at = CELLS.add(j << 19 | (CX[j].wrapping_mul(0x9e3779b1) >> 13) as usize);
+        let at = CELLS.add(j << 19 | (CX[j].wrapping_mul(0xf4c43) >> 13) as usize);
         AT[j] = at;
         let n = (*at)[1];
         *x.add(4 + j) = stretch((*at)[0] * 0.999 + 0.5) * n / (n + 1.0);
@@ -46,20 +46,22 @@ const LEN: usize = 1024;
 /// By use (0 log width, 1 centre): the regression's vector and result.
 static mut F: [[f32; D]; 2] = [[0.0; D]; 2];
 static mut OUT: [f32; 2] = [0.0; 2];
-static mut MEAN: [f32; D] = [0.0; D];
-/// By tap: sums of what the regressions missed in this tensor.
-static mut MISS: [[f32; 2]; 4] = [[0.0; 2]; 4];
+static mut MEAN: [f32; N] = [0.0; N];
+/// Component n of a vector of m from the ones before it: ridge regression, U' D U, see model.rs.
+#[inline(never)]
+unsafe fn infer(u: *const f32, x: *const f32, n: usize, m: usize) -> *mut f32 {
+    let mean = first(&raw mut MEAN);
+    mean.write_bytes(0, N);
+    each!(j, 0, n, {
+        after(mean, u, j, *x.add(j), m);
+    });
+    mean.add(n)
+}
 
 /// Columns in use of each part of the board: logarithms of what was decoded, one
 /// column of LEN rows per vector, by length.
 static mut USED: [usize; 8] = [0; 8];
 
-/// The regressions start as 20 I.
-pub unsafe fn start() {
-    each!(j, 0, 640, {
-        identity(BOARD.add(7400 * LEN + j * D * D), D, 20.0);
-    });
-}
 /// Room for n columns; returns the first one behind them.
 #[inline(never)]
 unsafe fn columns(len: usize, n: usize) -> *mut f32 {
@@ -68,8 +70,32 @@ unsafe fn columns(len: usize, n: usize) -> *mut f32 {
     *top += n;
     BOARD.add((part * 1500 + D + *top) * LEN)
 }
+/// The last weight tensor with rows of up to 192, whose rows tell something about the values that follow.
+static mut SRC: *const Tensor = null_mut();
+/// A row of SRC scaled to unit mean square, and what the regressions missed there.
+const N: usize = 196;
+static mut ROW: [f32; N] = [0.0; N];
+/// The sum of the rows, scaled.
+static mut DIR: [f32; N] = [0.0; N];
+#[inline(never)]
+unsafe fn load(row: usize) {
+    let g = first(&raw mut ROW);
+    g.write_bytes(0, N);
+    let t = &*SRC;
+    if row < t.rows {
+        each!(c, 0, t.cols, {
+            *g.add(c) = *t.data.add(row * t.cols + c) as i8 as f32;
+        });
+        norm(g);
+    }
+}
+/// By tap: ridge from the first 193 to the last.
+static mut LIKE: [[f32; N * N]; 4] = [[0.0; N * N]; 4];
 /// Adds columns that describe the rows of a weight tensor.
 pub unsafe fn describe(t: &Tensor) {
+    if t.cols < 193 {
+        SRC = t;
+    }
     let mut at = columns(t.rows, 4);
     let n = t.cols as f32;
     let mut p = t.data as *const i8;
@@ -102,121 +128,125 @@ fn place(v: u32, wide: bool) -> f32 {
 pub unsafe fn floats(dec: &mut Dec, t: &Tensor, wide: bool, id: usize, _truth: *const u8) {
     // one column of the board, or one for each of four taps
     let conv = t.cols == 4;
-    let taps = if conv { 4 } else { t.rows };
-    let n = t.rows * t.cols;
-    unsafe { core::hint::assert_unchecked(taps != 0) };
-    let len = n / taps;
-    unsafe { core::hint::assert_unchecked(len != 0) };
-    let div = if conv { 1 } else { len };
-    unsafe { core::hint::assert_unchecked(div != 0) };
+    let (taps, len, skip, step) = if conv { (4, t.rows, 1, 4) } else { (t.rows, t.cols, t.cols, 1) };
     // vectors along the residual axis keep to themselves: the signed values of those before give the centre
     let axis = wide && id > 42;
-    let base = columns(if axis { (id & 24) * 32 } else { len }, taps).sub(taps * LEN);
-    (&raw mut MISS).write_bytes(0, 1);
+    let base = columns(if axis { (id & 24) * 32 } else { len }, taps);
+    let dir = first(&raw mut DIR);
     let mut x0 = 0f32; // where in 0..1 the last one of the rows in sorted order was
-    let mut left = 0; // sign and exponent of the value before
-    each!(i, 0, n, {
-        let (tap, r) = (i / div % taps, if conv { i / 4 } else { i % len });
-        let row = r + *t.ord.add(r) as usize;
-        let cell = base.add(tap * LEN + row);
-        let key = id * 4 + tap;
-        let cov = BOARD.add(7400 * LEN + key * 2 * D * D);
-        if axis && row == 0 {
-            identity(cov.add(D * D), D, 10.0);
-        }
-        for q in 0..2 {
-            // the board's columns; for the centre of a vector the taps before
-            let near = q == 1 && wide;
-            let mut from = if near { cell.add(1000 * LEN) } else { cell };
-            let f = F[q].as_mut_ptr();
-            *f = 3.0;
-            *f.add(D - 2) = *cell.sub(1);
-            each!(j, 1, D - 2, {
-                from = from.sub(LEN);
-                *f.add(j) = *from;
-            });
-            // ridge regression of the last component on the others: U' D U, see model.rs
-            let mean = MEAN.as_mut_ptr();
-            mean.write_bytes(0, D);
-            each!(j, 0, D - 1, {
-                after(mean, cov.add(q * D * D), j, *f.add(j), D);
-            });
-            OUT[q] = *mean.add(D - 1);
-        }
-        let miss = MISS[tap].as_mut_ptr();
-        let k = row as f32 + 5.0;
-        let lw = OUT[0];
-        let m = OUT[1] + *miss.add(1) / k;
-        let s = squash(lw + *miss / k);
-        let sd = s / (1.0 - s);
-        let at = t.data.add(((if conv { row * 4 + tap } else { i }) * 2 + wide as usize) << wide as usize) as *mut u16;
-        #[cfg(feature = "enc")]
-        let real = *(_truth.add(at as usize - t.data as usize) as *const u16) as u32;
-        #[cfg(not(feature = "enc"))]
-        let real = 0;
-        // a row's place in the order says most about the lower byte of its first tap
-        let mut low = 0;
-        let ranked = t.code & 0x20 != 0 && tap == 0;
-        if ranked {
-            if r % 64 == 0 {
-                x0 = 0.0;
+    each!(tap, 0, taps, {
+        each!(r, 0, len, {
+            let row = r + *t.ord.add(r) as usize;
+            let cell = base.sub((taps - tap) * LEN).add(row);
+            let key = id * 4 + tap;
+            let cov = BOARD.add(7400 * LEN + key * 2 * D * D);
+            let like = first(&raw mut LIKE[tap]);
+            if r == 0 {
+                // the tensors before count less; units with like rows are another matter in each
+                identity(like, N, 1500.0);
             }
-            low = (x0 * 32.0) as u32;
-            loop {
-                let end = (low + 1) as f32 / 32.0;
-                let stop = dec.code(1.0 - past(end, x0, 64 - (r % 64) as i32), (real >> 3 & 31 == low) as u32) != 0;
-                x0 = if stop { (x0 + end) / 2.0 } else { end };
-                if stop {
-                    break;
+            for q in 0..2 {
+                if r == 0 {
+                    soften(cov.add(q * D * D), D, 0.3, 14.0);
                 }
-                low += 1;
+                // the board's columns; for the centre of a vector the taps before
+                let near = q == 1 && wide;
+                let mut from = if near { cell.add(1000 * LEN) } else { cell };
+                let f = F[q].as_mut_ptr();
+                *f = 3.0;
+                *f.add(D - 2) = *cell.sub(1);
+                each!(j, 1, D - 2, {
+                    from = from.sub(LEN);
+                    *f.add(j) = if near && conv && j > 3 { 0.0 } else { *from };
+                });
+                OUT[q] = *infer(cov.add(q * D * D), f, D - 1, D);
             }
-        }
-        let mut node = 1u32;
-        let mut centre = m;
-        for j in (0..16).rev() {
-            let place = |v: u32| place(v, wide) - centre;
-            let lo = (node << (j + 1)) & 0x7fff;
-            let mid = if j == 15 { -m } else { place(lo + (1 << j)) };
-            // mass on both sides of the middle, from the tail that keeps precision
-            let k = f32x4_div(f32x4(2.86, 1.4, 0.55, 0.3), f32x4_splat(if mid > 0.0 { -sd } else { sd }));
-            let z = |v: f32| f32x4_mul(f32x4_splat(v), k);
-            let x = if j == 15 {
-                z(if wide { -mid.abs() } else { 0.0 })
-            } else {
-                let half = squash4(z(mid));
-                let mass = |v: f32| f32x4_add(f32x4_abs(f32x4_sub(squash4(z(v)), half)), f32x4_splat(1e-9));
-                let (a, b) = (mass(place(lo)), mass(place(lo + (2 << j))));
-                // kept away from 0 and 1
-                let r = f32x4_div(b, f32x4_add(a, b));
-                stretch4(f32x4_add(f32x4_mul(r, f32x4_splat(0.999)), f32x4_splat(0.0005)))
-            };
-            let key = key as u32 | node << 9;
-            CX = [key, node, j << 25 | key & 511, left << 24 | key];
-            let bit = if ranked && j < 8 && j > 2 { low >> j - 3 & 1 } else { mix(dec, x, 16 << wide as usize | j as usize, real >> j & 1) };
-            node = node * 2 + bit;
-            if wide && node == 3 {
-                centre = -m;
+            // units with like rows
+            let g = first(&raw mut ROW);
+            if r == 0 {
+                dir.write_bytes(0, N);
+                each!(i, 0, len, {
+                    load(i);
+                    axpy(dir, g, 0.006, 192);
+                });
             }
-        }
-        *at = node as u16;
-        left = node >> 8;
-        let lg = place(node & 0x3fff | 0x3800, false) + 0.00390625; // x / 128 - 120
-        *cell = lg;
-        *cell.add(1000 * LEN) = f32::from_bits(node << 16);
-        let e = if wide { f32::from_bits(node << 16) } else { lg } - m;
-        let e2 = e * e / (sd * sd);
-        let rob = 11.0 / (10.0 + e2);
-        let z = (rob * e2 - 1.0) * 0.75;
-        *miss += z;
-        *miss.add(1) += rob * e;
-        for q in 0..2 {
-            let f = F[q].as_mut_ptr();
-            *f.add(D - 1) = if q == 0 { lw + z } else { e + m };
-            if q == 1 {
-                axpy(f, f, sqrt(rob / (sd * sd + 3e-5)) - 1.0, D);
+            load(row);
+            *g.add(192) = dot(g, dir, 192);
+            *g.add(193) = 14.0;
+            let guess = infer(like, g, 194, N);
+            let lw = OUT[0];
+            let s = squash(lw + *guess);
+            let sd = s / (1.0 - s);
+            let m = OUT[1] + *guess.add(1) * sd;
+            let at = t.data.add(((row * step + tap * skip) * 2 + wide as usize) << wide as usize) as *mut u16;
+            #[cfg(feature = "enc")]
+            let real = *(_truth.add(at as usize - t.data as usize) as *const u16) as u32;
+            #[cfg(not(feature = "enc"))]
+            let real = 0;
+            // a row's place in the order says most about the lower byte of its first tap
+            let mut low = 0;
+            let ranked = t.code & 0x20 != 0 && tap == 0;
+            if ranked {
+                if r % 64 == 0 {
+                    x0 = 0.0;
+                }
+                low = (x0 * 32.0) as u32;
+                loop {
+                    let end = (low + 1) as f32 / 32.0;
+                    let stop = dec.code(1.0 - past(end, x0, 64 - (r % 64) as i32), (real >> 3 & 31 == low) as u32) != 0;
+                    x0 = if stop { (x0 + end) / 2.0 } else { end };
+                    if stop {
+                        break;
+                    }
+                    low += 1;
+                }
             }
-            absorb(cov.add(q * D * D), f, D);
-        }
+            let mut node = 1u32;
+            let mut centre = m;
+            for j in (0..16).rev() {
+                let place = |v: u32| place(v, wide) - centre;
+                let lo = (node << (j + 1)) & 0x7fff;
+                let mid = if j == 15 { -m } else { place(lo + (1 << j)) };
+                // mass on both sides of the middle, from the tail that keeps precision
+                let k = f32x4_div(f32x4(2.86, 1.4, 0.55, 0.3), f32x4_splat(if mid > 0.0 { -sd } else { sd }));
+                let z = |v: f32| f32x4_mul(f32x4_splat(v), k);
+                let x = if j == 15 {
+                    z(if wide { -mid.abs() } else { 0.0 })
+                } else {
+                    let half = squash4(z(mid));
+                    let mass = |v: f32| f32x4_add(f32x4_abs(f32x4_sub(squash4(z(v)), half)), f32x4_splat(1e-9));
+                    let (a, b) = (mass(place(lo)), mass(place(lo + (2 << j))));
+                    // kept away from 0 and 1
+                    let r = f32x4_div(b, f32x4_add(a, b));
+                    stretch4(f32x4_add(f32x4_mul(r, f32x4_splat(0.999)), f32x4_splat(0.0005)))
+                };
+                let key = key as u32 | node << 9;
+                CX = [key, node, j << 25 | key & 511, (*(cell.add(999 * LEN) as *const u32) & 0xff000000) | key]; // sign and exponent in the column before
+                let bit = if ranked && j < 8 && j > 2 { low >> j - 3 & 1 } else { mix(dec, x, 16 << wide as usize | j as usize, real >> j & 1) };
+                node = node * 2 + bit;
+                if wide && node == 3 {
+                    centre = -m;
+                }
+            }
+            *at = node as u16;
+            let lg = place(node & 0x3fff | 0x3800, false) + 0.00390625; // x / 128 - 120
+            *cell = lg;
+            *cell.add(1000 * LEN) = f32::from_bits(node << 16);
+            let e = if wide { f32::from_bits(node << 16) } else { lg } - m;
+            let e2 = e * e / (sd * sd);
+            let rob = 11.0 / (10.0 + e2);
+            let z = (rob * e2 - 1.0) * 0.75;
+            *g.add(194) = z + *guess;
+            *g.add(195) = e / sd * rob + *guess.add(1);
+            each!(q, 0, 2, {
+                let f = F[q].as_mut_ptr();
+                *f.add(D - 1) = if q == 0 { lw + z } else { e + m };
+                if q == 1 {
+                    axpy(f, f, sqrt(rob / (sd * sd + 3e-5)) - 1.0, D);
+                }
+                absorb(cov.add(q * D * D), f, D);
+            });
+            absorb(like, g, N);
+        });
     });
 }

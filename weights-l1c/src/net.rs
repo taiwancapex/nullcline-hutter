@@ -11,21 +11,24 @@ pub const I: usize = 20; // inputs, the last one is 1.0
 pub const H: usize = 16; // hidden units
 const O: usize = H + I; // inputs of the output layer
 const SETS: usize = 41 * 8; // nodes of the shared set, then of each role
-/// out = x m, for n rows of w values.
+/// out = x m, for n rows of w values, 16 at a time; rows of m and values of x lie s and t apart.
 #[inline(never)]
-pub unsafe fn product(out: *mut f32, m: *const f32, w: usize, x: *const f32, n: usize) {
+pub unsafe fn product(out: *mut f32, m: *const f32, s: usize, w: usize, x: *const f32, t: usize, n: usize) {
     let mut j = 0;
     while j < w {
-        let (mut a, mut b) = (all(0.0), all(0.0));
-        each!(i, 0, n, {
-            let r = m.add(i * w + j) as *const v128;
-            let y = all(*x.add(i));
+        let (mut a, mut b, mut c, mut d) = (all(0.0), all(0.0), all(0.0), all(0.0));
+        let mut i = 0;
+        while i < n {
+            let r = m.add(i * s + j) as *const v128;
+            let y = all(*x.add(i * t));
             a = f32x4_add(a, f32x4_mul(y, v128_load(r)));
             b = f32x4_add(b, f32x4_mul(y, v128_load(r.add(1))));
-        });
-        v128_store(out.add(j) as *mut v128, a);
-        v128_store(out.add(j + 4) as *mut v128, b);
-        j += 8;
+            c = f32x4_add(c, f32x4_mul(y, v128_load(r.add(2))));
+            d = f32x4_add(d, f32x4_mul(y, v128_load(r.add(3))));
+            i += 1;
+        }
+        *(out.add(j) as *mut [v128; 4]) = [a, b, c, d];
+        j += 16;
     }
 }
 pub struct Net {
@@ -37,8 +40,8 @@ pub struct Net {
     a: [f32; H],            // slope of the hidden values
     g: [f32; H],            // gradient of the hidden values
     s: [f32; O * O],        // second moments of y
-    c: [f32; O * O + 4],    // their inverse
-    z: [f32; O + 4],        // inverse * y
+    c: [f32; O * O + 12],    // their inverse
+    z: [f32; O + 12],       // inverse * y
     role: usize,
     t: usize,
 }
@@ -53,8 +56,8 @@ impl Net {
     pub unsafe fn new() {
         let mut s = 1u32;
         each!(i, 0, I * H, {
-            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
-            NET.w[i] = (s >> 16) as f32 / 131072.0 - 0.25;
+            s = s.wrapping_mul(1664525);
+            NET.w[i] = s as i32 as f32 / 8589934592.0;
         });
         each!(i, 0, O, {
             NET.c[i * O + i] = 20.0;
@@ -68,7 +71,7 @@ impl Net {
     }
     pub unsafe fn forward() {
         let one = all(1.0);
-        product(net!(y), net!(w), H, net!(y).add(H), I);
+        product(net!(y), net!(w), H, H, net!(y).add(H), 1, I);
         axpy(net!(y), net!(b).add(NET.role * H), 1.0, H);
         each!(j, 0, H / 4, {
             let y = (net!(y) as *mut v128).add(j);
@@ -85,7 +88,7 @@ impl Net {
             Net::inverse();
         }
         NET.t += 1;
-        product(net!(z), net!(c), O, net!(y), O);
+        product(net!(z), net!(c), O, O, net!(y), 1, O);
     }
     /// c = (s / count + ridge)^-1 by Gauss-Jordan; s then fades.
     unsafe fn inverse() {

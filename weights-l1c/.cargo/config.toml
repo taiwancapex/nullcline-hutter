@@ -17,4 +17,4 @@ rustflags = ["-C", "target-feature=+simd128", "-C", "link-arg=--initial-memory=8
   "-C", "llvm-args=--enable-constraint-elimination=false",
   "-C", "llvm-args=--sink-common-insts",
   "-C", "llvm-args=--phi-node-folding-threshold=3",
-  "-C", "llvm-args=--bonus-inst-threshold=0"]
+  "-C", "llvm-args=--replexitval=never"]

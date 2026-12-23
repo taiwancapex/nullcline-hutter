@@ -103,7 +103,6 @@ impl Dec {
             self.low = 0;
         }
         self.p = p;
-        self.range = u32::MAX;
         each!(_n, 0, 4, {
             self.shift();
         });
@@ -201,10 +200,8 @@ static mut TWIN: *mut u8 = null_mut();
 static mut SPAN: u32 = u32::MAX;
 unsafe fn twin(p: u32, bit: usize) {
     let mut bound = (SPAN >> 11) * p;
-    if bit == 0 {
-        SPAN = bound;
-    } else {
-        SPAN -= bound;
+    SPAN = if bit == 0 { bound } else { SPAN - bound };
+    if bit != 0 {
         let mut q = TWIN.add(3);
         while bound != 0 {
             bound += *q as u32;
@@ -223,7 +220,7 @@ static mut KNOWN: i32 = -1;
 static mut DEC: Dec = IDLE;
 const IDLE: Dec = Dec {
     p: null_mut(),
-    range: 0,
+    range: u32::MAX,
     code: 0,
     #[cfg(feature = "enc")]
     low: 0,
@@ -258,10 +255,10 @@ unsafe fn tree(at: usize, bits: u32, limit: i32) -> usize {
             // contexts: the last 6, 3 and 1 bytes, the tensor
             let mut past = PAST;
             each!(j, 0, 4, {
-                CX[j] = (((past << 16).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32).wrapping_add(node as u32 * 0x2f0b4c4 + bits);
+                CX[j] = (((past << 16).wrapping_mul(0x1e377) >> 32) as u32).wrapping_add(node as u32 * 0x2f0b4c4 + bits);
                 past <<= 20;
             });
-            CX[3] += ID as u32 * 0x5bd1;
+            CX[3] += ID as u32;
             #[cfg(feature = "enc")]
             let truth = {
                 DEC.next += 1;
@@ -322,20 +319,11 @@ pub struct Tensor {
 struct Name {
     text: [u8; 128], // length, characters
     head: [u8; 12], // layer + 1, type, number of dimensions, dimensions, encoding
+    hash: u32, // of the characters, digits of the layer left out
     next: usize, // the name that followed last time
 }
 static mut CARRY: [u32; CARRIED / 4 + 99] = [0; CARRIED / 4 + 99];
 
-unsafe fn compare(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let mut i = 0;
-    loop {
-        let d = *a.add(i) as i32 - *b.add(i) as i32;
-        i += 1;
-        if d != 0 || i == n {
-            return d;
-        }
-    }
-}
 
 /// Quantised weights as the baseline codes them: 4 bits by the mean size of row and column. The values are known.
 unsafe fn old_weights(t: &Tensor) {
@@ -380,8 +368,7 @@ unsafe fn values(t: *mut Tensor, ci: usize, slot: usize) {
     if enc == 6 {
         // one id per name; the few tensors outside the layers share one
         let role = if slot == 0 { 0 } else { ci - 22 };
-        let by_col = matches!(ci, 40 | 47 | 51 | 57) || slot == 0 && t.rows < t.cols;
-        Model::weights(&mut DEC, t, role, slot, by_col, truth);
+        Model::weights(&mut DEC, t, role, slot, truth);
         describe(t);
     } else if enc > 7 {
         floats(&mut DEC, t, enc == 10, ci, truth);
@@ -389,8 +376,12 @@ unsafe fn values(t: *mut Tensor, ci: usize, slot: usize) {
 }
 /// The tensors of a layer: the key's convolution (32) goes before its projection.
 unsafe fn layer_values(tensors: *mut Tensor, slot: usize) {
+    static ORDER: [u8; 27] = [33, 34, 35, 25, 26, 27, 28, 32, 29, 30, 31, 43, 44, 45, 46, 47, 48, 49, 50, 36, 37, 38, 39, 40, 41, 42, 24];
     each!(n, 0, 72, {
-        let ci = if n == 29 { 32 } else { n - (n > 29 && n < 33) as usize };
+        let mut ci = n;
+        if n > 23 && n < 51 {
+            ci = ORDER[n - 24] as usize;
+        }
         values(tensors.add(ci * SLOTS + slot), ci, slot);
     });
 }
@@ -399,7 +390,6 @@ unsafe fn layer_values(tensors: *mut Tensor, slot: usize) {
 pub unsafe extern "C" fn decode(blob: *const u8, _blob_len: usize, out_len: usize) -> *mut u8 {
     DEC.start(blob);
     fill(MIX, 64 * 8, 0.2);
-    float::start();
     #[cfg(feature = "enc")]
     {
         DEC.out = ENC_OUT;
@@ -408,7 +398,7 @@ pub unsafe extern "C" fn decode(blob: *const u8, _blob_len: usize, out_len: usiz
     let named: *mut Name = zeroed(NAMES);
     Model::new();
     let mut key: *mut *mut Tensor = zeroed::<*mut Tensor>(99).add(1);
-    let (mut names, mut prev, mut layer) = (0, NAMES - 1, 0);
+    let (mut names, mut layer) = (0, 0);
 
     each!(i, 0, COUNT, {
         if i == IN_B {
@@ -420,8 +410,7 @@ pub unsafe extern "C" fn decode(blob: *const u8, _blob_len: usize, out_len: usiz
         // Name: the one that followed last time, or spelled out.
         let mut slot = 0;
         let mut ci;
-        ID = prev;
-        let last = &mut *named.add(prev);
+        let last = &mut *named.add(ID);
         if flag(0) {
             ci = last.next;
             if (*named.add(ci)).head[0] != 0 {
@@ -431,14 +420,14 @@ pub unsafe extern "C" fn decode(blob: *const u8, _blob_len: usize, out_len: usiz
             ID = NAMES;
             let mut n = byte();
             let new = (*named.add(names)).text.as_mut_ptr();
-            new.write_bytes(0, 128);
+            let mut end = 0;
+            let mut hash = 0u32;
             let mut number = 1;
             let mut past = 0;
             while n != 0 {
                 n -= 1;
                 let mut c = tree(CHARS + past * 256, 8, 255);
                 past = (past << 8 | c) & 0xffff;
-                let mut end = *new as usize;
                 if *new.add(1) == b'b' && c < 58 && c > 47 {
                     // the layer's number, written as one #
                     number = number * 10 + c - 57;
@@ -447,19 +436,21 @@ pub unsafe extern "C" fn decode(blob: *const u8, _blob_len: usize, out_len: usiz
                     if *new.add(end) == b'#' {
                         end -= 1;
                     }
+                } else {
+                    hash = (hash + c as u32) * 31;
                 }
                 end += 1;
-                *new = end as u8;
                 *new.add(end) = c as u8;
             }
+            *new = end as u8;
+            (*named.add(names)).hash = hash;
             ci = 0;
-            while compare((*named.add(ci)).text.as_ptr(), new, 128) != 0 {
+            while (*named.add(ci)).hash != hash {
                 ci += 1;
             }
             names += (ci == names) as usize;
         }
         last.next = ci;
-        prev = ci;
         ID = ci;
         if slot != 0 {
             layer = slot;
@@ -474,13 +465,13 @@ pub unsafe extern "C" fn decode(blob: *const u8, _blob_len: usize, out_len: usiz
                 *head.add(3 + k) = byte() as u8;
             });
         }
-        let kind = *head.add(1);
+        let kind = (*head.add(1) as usize).min(2);
         let dims = *head.add(2) as usize;
         let end = head.add(4 * dims);
         let cols = (end.sub(1) as *const u32).read_unaligned() as usize;
         let rows = if dims == 2 { (head.add(3) as *const u32).read_unaligned() as usize } else { 1 };
         let code = *end.add(3);
-        let width = cols << kind.min(2);
+        let width = cols << kind;
         let bytes = rows * width;
         core::hint::assert_unchecked(bytes != 0);
         let place = tensors.add(ci * SLOTS + slot);
@@ -518,16 +509,13 @@ pub unsafe extern "C" fn decode(blob: *const u8, _blob_len: usize, out_len: usiz
                     let wide = enc == 10;
                     let from = q as usize - data as usize;
                     q = q.add(2 * wide as usize);
-                    if known {
-                        KNOWN = *q.add(1) as i32;
-                    }
+                    let mask = known as i32 - 1;
+                    KNOWN = *q.add(1) as i32 | mask;
                     let hi = if wide { tree(at + from.min(16) * 64, 8, 255) } else { tree(at, 8, 0) };
                     if wide {
                         at = LOW32;
                     }
-                    if known {
-                        KNOWN = *q as i32;
-                    }
+                    KNOWN = *q as i32 | mask;
                     *q = tree(at + 256 + hi * 256, 8, 0) as u8;
                     *q.add(1) = hi as u8;
                     q = q.add(2);

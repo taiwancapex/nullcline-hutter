@@ -6,9 +6,9 @@ cmix-neif-brainfreeze.
 
 | | Baseline | weights-l1b | This entry |
 |---|---|---|---|
-| Blob | 3,223,848 | 3,209,288 | 3,160,458 |
-| Decoder | 7,999 | 13,571 | 12,787 |
-| Total | 3,231,847 | 3,222,859 | 3,173,245 |
+| Blob | 3,223,848 | 3,209,288 | 3,158,316 |
+| Decoder | 7,999 | 13,571 | 13,377 |
+| Total | 3,231,847 | 3,222,859 | 3,171,693 |
 
 - `src/model.rs`: magnitude and sign of one weight after the other. A regression predicts the signed value from
   ridges along the residual axis, fixed partners and a bank of all earlier vectors.
@@ -32,3 +32,5 @@ node pack.mjs target/enc/wasm32-unknown-unknown/release/weights_l1c.wasm BASELIN
 The LLVM switches in `.cargo/config.toml` come from `flagsearch.py` and belong to rustc 1.96.0: another
 compiler gives another size, but the same output. `quick.sh`: blob without magnitudes and signs, and the decoder's size, in
 seconds. `enc.sh`: whole blob without the verdict.
+
+Decoding needs 768 MiB and about 35 s of CPU time in Node 24 on an i5-13420H (limit: 120 s).
