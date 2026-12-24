@@ -500,7 +500,7 @@ impl Reg {
         if self.k % 2 == 0 {
             // one Gauss-Seidel step from the last weights, in turns; old counts fade every 16 values
             let t = self.k / 2 % 2;
-            let fade = if t == 0 { -2.0 / 30000.0 } else { -2.0 / 1000.0 };
+            let fade = if t == 0 { -2.0 / 15000.0 } else { -2.0 / 500.0 };
             let a = first(&raw mut self.a[t]);
             // held to 0: the far end of the stack, which is never reached
             step(a, first(&raw mut self.w[t]), 16 as *const f32, first(&raw mut HOLD));
@@ -513,7 +513,7 @@ impl Reg {
         let (m, n) = (dot(first(&raw mut self.w[0]), x, K), dot(first(&raw mut self.w[1]), x, K));
         RM[0] = m;
         RM[1] = n;
-        RM[2] = n + (m - n) * squash((self.e[1] - self.e[0]) * 50.0);
+        RM[2] = n + (m - n) * squash((self.e[1] - self.e[0]) * 35.0);
     }
     #[inline(never)]
     unsafe fn learn(&mut self, y: f32) {
@@ -812,7 +812,7 @@ impl Model {
                         let p = [slow / e, (mu - slow) / e, RX[0], RX[1], RX[2], RX[8], RX[9], RX[10]];
                         let ps = squash(dot(sw, p.as_ptr(), F) * xc);
                         let bit = dec.code(ps, (real > 0) as u32);
-                        axpy(sw, p.as_ptr(), (bit as f32 - ps) / 100.0 * xc, F);
+                        axpy(sw, p.as_ptr(), (bit as f32 - ps) / 170.0 * xc, F);
                         if bit == 0 {
                             v = -m;
                         }

@@ -33,7 +33,7 @@ pub unsafe extern "C" fn mix(dec: &mut Dec, given: v128, set: usize, truth: u32)
     each!(j, 0, 4, {
         let c = AT[j];
         let [q, n] = *c;
-        *c = [q + (bit as f32 - 0.5 - q) / (n + 1.05), n + 1.0 - n / 20.0];
+        *c = [q + (bit as f32 - 0.5 - q) / (n + 1.05), n + 1.0 - n / 10.0];
     });
     bit
 }
@@ -143,11 +143,11 @@ pub unsafe fn floats(dec: &mut Dec, t: &Tensor, wide: bool, id: usize, _truth: *
             let like = first(&raw mut LIKE[tap]);
             if r == 0 {
                 // the tensors before count less; units with like rows are another matter in each
-                identity(like, N, 1500.0);
+                identity(like, N, 900.0);
             }
             for q in 0..2 {
                 if r == 0 {
-                    soften(cov.add(q * D * D), D, 0.3, 14.0);
+                    soften(cov.add(q * D * D), D, 0.3, 30.0);
                 }
                 // the board's columns; for the centre of a vector the taps before
                 let near = q == 1 && wide;
@@ -234,7 +234,7 @@ pub unsafe fn floats(dec: &mut Dec, t: &Tensor, wide: bool, id: usize, _truth: *
             *cell.add(1000 * LEN) = f32::from_bits(node << 16);
             let e = if wide { f32::from_bits(node << 16) } else { lg } - m;
             let e2 = e * e / (sd * sd);
-            let rob = 11.0 / (10.0 + e2);
+            let rob = 7.0 / (6.0 + e2);
             let z = (rob * e2 - 1.0) * 0.75;
             *g.add(194) = z + *guess;
             *g.add(195) = e / sd * rob + *guess.add(1);
