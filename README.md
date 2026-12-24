@@ -4,6 +4,8 @@ GPL-3.0 material for the Hutter Prize cause of Nullcline. It is separate from th
 MIT-licensed `nullcline` repository because it derives from GPL-3.0 entries.
 Not affiliated with the Hutter Prize or with the authors below.
 
+Live progress, rules and how to take part: <https://nullcline.taiwancapex.com/hutter>
+
 | Path | What it is |
 |---|---|
 | `upstream/` | Unmodified files of [cmix-neif-brainfreeze](https://github.com/RileyLeff/cmix-neif-brainfreeze) at commit `d793f0b97684193c74e43c39b58636a5fb874191`: the packed transformer weights, `src/tf1/` and the licence |
